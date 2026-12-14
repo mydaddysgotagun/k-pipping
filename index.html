@@ -245,6 +245,8 @@ details.more > summary { cursor: pointer; font-size: .9rem; color: var(--muted);
   // ---------- small helpers ----------
   const stripVS = s => String(s || '').replace(/[︎️‍]/g, '');
   const norm = s => stripVS(s).toLowerCase().replace(/ё/g, 'е');
+  // admin emojis compared by their base symbol: "🧝🏻‍♀️" (as in a post) = "🧝🏻♀" (stripped) = "🧝"
+  const emKey = e => (stripVS(e).match(/\p{Extended_Pictographic}/u) || [''])[0];
   const esc = s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const uniq = a => [...new Set(a)];
   const LEAD_DECOR = /^[^\p{L}\p{N}\[@#]+/u;   // leading emoji / bullets / spaces
@@ -338,8 +340,15 @@ details.more > summary { cursor: pointer; font-size: .9rem; color: var(--muted);
   }
 
   // ---------- order tokens ----------
-  function ordersInLine(line) {
+  // shop.orderRe (optional): shops whose order numbers carry the country ("#кит630" -> "кит630")
+  function ordersInLine(line, shop) {
     const out = [];
+    if (shop && shop.orderRe) {
+      const re = new RegExp(shop.orderRe.source, 'gi');
+      let m;
+      while ((m = re.exec(stripVS(line)))) { const t = shop.orderToken(m); if (!out.includes(t)) out.push(t); }
+      return out;
+    }
     const re = /#\s*(колл\s*\d+(?:\.\d+)?|\d+)/gi;
     let m;
     while ((m = re.exec(stripVS(line)))) out.push(m[1].replace(/\s+/g, '').toLowerCase());
@@ -426,12 +435,23 @@ details.more > summary { cursor: pointer; font-size: .9rem; color: var(--muted);
     const part = (h.match(/часть\s*(\d+)/i) || [])[1] || null;
     return { country: shop.countryOf(m[1]), num: +m[2], emoji: em ? stripVS(em[1]).trim() : null, part };
   }
-  function targetLinesInShipping(text, target) {
+  const ENTRY_START = /^\s*(?:✅|☑️|☑)?\s*\d+\s*[.)]\s*\[/;
+  function targetLinesInShipping(text, target, shop) {
     const out = { entries: [], ambiguous: [], namesakes: [] };
-    for (const l of stripVS(text).split('\n')) {
+    const lines = stripVS(text).split('\n');
+    for (let i = 0; i < lines.length; i++) {
+      const l = lines[i];
       const hit = findTargetInLine(l, target);
       if (!hit.status) continue;
-      const rec = { line: l.trim(), orders: ordersInLine(l.slice(hit.end)) };
+      const rec = { line: l.trim(), orders: ordersInLine(l.slice(hit.end), shop) };
+      // "21. [id..|@..] - 3к - 330р" with the orders on the lines below it ("#кит630 - 2к")
+      if (shop && shop.ordersBelowEntry && !rec.orders.length) {
+        for (let j = i + 1; j < lines.length; j++) {
+          const n = lines[j];
+          if (!n.trim() || ENTRY_START.test(n) || findTargetInLine(n, target).status || /\[(id|club)\d+\|/.test(n)) break;
+          for (const o of ordersInLine(n, shop)) if (!rec.orders.includes(o)) rec.orders.push(o);
+        }
+      }
       if (hit.status === 'match') out.entries.push(rec);
       else if (hit.status === 'name-only') out.ambiguous.push(rec.line);
       else out.namesakes.push(rec.line);
@@ -481,7 +501,7 @@ details.more > summary { cursor: pointer; font-size: .9rem; color: var(--muted);
   function classifyItem(text) {
     const t = norm(text);
     if (/номер коробк|коробк/.test(t) && !/разбор|оплат/.test(t)) return 'box';
-    if (/дефект/.test(t)) return 'defects';
+    if (/дефект|фото\s+дф/.test(t)) return 'defects';
     // "фото ОБВЕДЕННОГО стаффа ... (виден номер разбора)" is a photo request, not an order field
     if (/^(прикрепите\s+)?(фото|скрин)/.test(t) || /прикрепите\s+(фото|скрин)/.test(t)) return 'photo';
     if (/упаков|пожелани|топлоадер/.test(t)) return 'packaging';
@@ -543,6 +563,18 @@ details.more > summary { cursor: pointer; font-size: .9rem; color: var(--muted);
     if (s.includes(':')) s = s.slice(s.lastIndexOf(':') + 1);
     const methods = s.split('/').map(x => x.trim().replace(/[;.,]+$/, '')).filter(x => x && x.length < 25);
     return methods.length >= 1 ? methods : null;
+  }
+
+  // "~ доступные службы доставки: почта/яндекс/озон (почтой отправка быстрее!)", "~ доставка возможна почтой/авито/яндекс"
+  const METHOD_WORD = { 'почтой': 'почта', 'яндексом': 'яндекс', 'озоном': 'озон', 'авито': 'авито', 'сдэком': 'сдэк' };
+  function methodsFromRules(text) {
+    for (const l of stripVS(text || '').split('\n')) {
+      if (/шаблон/i.test(l)) break;
+      if (!/доставк|служб/i.test(l)) continue;
+      const m = l.match(/([а-яё0-9]+(?:\s*\/\s*[а-яё0-9]+)+)/i);
+      if (m) return m[1].split('/').map(w => w.trim().toLowerCase()).map(w => METHOD_WORD[w] || w);
+    }
+    return null;
   }
 
   // ---------- VK access ----------
@@ -634,7 +666,7 @@ details.more > summary { cursor: pointer; font-size: .9rem; color: var(--muted);
         const c = cache[key] || (cache[key] = await api('board.getComments', { group_id: shop.groupId, topic_id: topic.id, count: 5, sort: 'asc' }));
         rulesText = c.items.filter(x => x.from_id < 0).map(x => x.text).join('\n\n');
         template = parseTemplate(rulesText);
-        held = boxesHeldInRules(shop, rulesText);
+        held = shop.heldList === false ? null : boxesHeldInRules(shop, rulesText);
         if (!template) W.push({ level: 'error', text: 'Не удалось найти шаблон заявки в правилах — собрал данные черновиком.', links: [{ label: topic.title, url: tUrl }] });
       }
     } catch (e) { if (e instanceof FatalVkError) throw e;
@@ -653,7 +685,7 @@ details.more > summary { cursor: pointer; font-size: .9rem; color: var(--muted);
         const tag = shop.boxTag(b.country, b.num);
         const s = await api('wall.search', { owner_id: -shop.groupId, query: tag, count: 100 });
         let posts = s.items.filter(p => p.post_type !== 'reply' && !p.post_id)
-          .map(p => ({ p, h: parseShippingHeader(shop, (p.text || '').split('\n')[0]) }))
+          .map(p => ({ p, h: shop.parseShippingPost ? shop.parseShippingPost(p.text || '') : parseShippingHeader(shop, (p.text || '').split('\n')[0]) }))
           .filter(x => x.h && x.h.country === b.country && x.h.num === b.num);
         if (!posts.length) {
           W.push({ level: 'error', text: `Не найден пост оплаты доставки для коробки ${label} (${tag}).` });
@@ -661,23 +693,23 @@ details.more > summary { cursor: pointer; font-size: .9rem; color: var(--muted);
           continue;
         }
         const emojis = uniq(posts.map(x => x.h.emoji).filter(Boolean));
-        if (admin && emojis.length && !emojis.includes(admin)) {
+        if (admin && emojis.length && !emojis.some(e => emKey(e) === emKey(admin))) {
           r.wrongAdmin = emojis.join('/');
           W.push({ level: 'error', text: `Коробка ${label} у администратора ${r.wrongAdmin}, а выбран ${admin}. Коробка не включена в эту заявку — оформите для неё отдельную заявку у ${r.wrongAdmin}.`, links: posts.map(x => ({ label: `${tag}${x.h.part ? ' часть ' + x.h.part : ''}`, url: postLink(shop, x.p.id) })) });
           continue;
         } else if (notListed)
-          W.push({ level: emojis.includes(admin) ? 'info' : 'warn', text: `Коробки ${label} нет в списке «на руках у администратора» в правилах ${admin}` + (emojis.includes(admin) ? ' (список, вероятно, не обновлён; по посту оплаты доставки коробка у этого администратора).' : '. Проверьте администратора.') });
+          W.push({ level: emojis.some(e => emKey(e) === emKey(admin)) ? 'info' : 'warn', text: `Коробки ${label} нет в списке «на руках у администратора» в правилах ${admin}` + (emojis.some(e => emKey(e) === emKey(admin)) ? ' (список, вероятно, не обновлён; по посту оплаты доставки коробка у этого администратора).' : '. Проверьте администратора.') });
         for (const { p, h } of posts) {
           addSrc(`Оплата доставки ${label}${h.part ? ' (часть ' + h.part + ')' : ''}`, postLink(shop, p.id));
           r.posts.push(p.id);
-          const fromPost = targetLinesInShipping(p.text || '', target);
-          for (const o of ordersInLine(p.text || '')) if (!r.allOrders.includes(o)) r.allOrders.push(o);
+          const fromPost = targetLinesInShipping(p.text || '', target, shop);
+          for (const o of ordersInLine(p.text || '', shop)) if (!r.allOrders.includes(o)) r.allOrders.push(o);
           let fromComments = { entries: [], ambiguous: [], namesakes: [] };
           try {
             const c = await api('wall.getComments', { owner_id: -shop.groupId, post_id: p.id, count: 100, sort: 'asc' });
             for (const cm of c.items.filter(x => x.from_id === -shop.groupId)) {
-              for (const o of ordersInLine(cm.text || '')) if (!r.allOrders.includes(o)) r.allOrders.push(o);
-              const t = targetLinesInShipping(cm.text || '', target);
+              for (const o of ordersInLine(cm.text || '', shop)) if (!r.allOrders.includes(o)) r.allOrders.push(o);
+              const t = targetLinesInShipping(cm.text || '', target, shop);
               fromComments.entries.push(...t.entries); fromComments.ambiguous.push(...t.ambiguous); fromComments.namesakes.push(...t.namesakes);
             }
           } catch (e) { if (e instanceof FatalVkError) throw e; W.push({ level: 'info', text: `Комментарии к посту ${label} не прочитаны: ${errText(e)}` }); }
@@ -696,6 +728,22 @@ details.more > summary { cursor: pointer; font-size: .9rem; color: var(--muted);
           if (ns.length) W.push({ level: 'info', text: `${label}: строки с тем же именем, но другим профилем (пропущены):\n${ns.join('\n')}` });
           if (fromPost.entries.some(e => !e.orders.length)) W.push({ level: 'warn', text: `${label}: строка участника без номеров разборов:\n${fromPost.entries.filter(e => !e.orders.length).map(e => e.line).join('\n')}` });
         }
+        if (shop.receipt) {
+          // "китайская коробка #9 получена … админ 🐈": requests are accepted only after this post
+          try {
+            const q = shop.receipt.query(b);
+            const rs = cache['rc:' + q] || (cache['rc:' + q] = await api('wall.search', { owner_id: -shop.groupId, query: q, count: 20 }));
+            const hitR = rs.items.filter(p => p.post_type !== 'reply' && !p.post_id)
+              .map(p => ({ p, h: shop.receipt.parse(p.text || '') })).find(x => x.h && x.h.country === b.country && x.h.num === b.num);
+            if (!hitR) W.push({ level: 'warn', text: `Поста о получении коробки ${label} не найдено. По правилам шопа заявку можно оставить только после него — проверьте, приехала ли коробка.` });
+            else {
+              addSrc(`Получение ${label}`, postLink(shop, hitR.p.id));
+              if (hitR.h.albumId) r.albumId = hitR.h.albumId;
+              if (admin && hitR.h.emoji && emKey(hitR.h.emoji) !== emKey(admin))
+                W.push({ level: 'warn', text: `В посте о получении ${label} указан администратор ${hitR.h.emoji}, а выбран ${admin}. Проверьте.`, links: [{ label: 'пост о получении', url: postLink(shop, hitR.p.id) }] });
+            }
+          } catch (e) { if (e instanceof FatalVkError) throw e; W.push({ level: 'info', text: `Пост о получении ${label} не проверен: ${errText(e)}` }); }
+        }
         if (!r.orders.length) {
           W.push({ level: 'error', text: `В оплате доставки ${label} не найдено записей пользователя.`, links: r.posts.map(id => ({ label: 'пост', url: postLink(shop, id) })) });
           r.error = 'no-entries';
@@ -706,8 +754,9 @@ details.more > summary { cursor: pointer; font-size: .9rem; color: var(--muted);
       }
     }
 
-    // 3) orders -> merchandise payment posts
-    for (const r of boxRes) {
+    // 3) orders -> merchandise payment posts (not for shops whose request needs only the order numbers)
+    const wantPayments = !shop.noPaymentLinks;
+    for (const r of wantPayments ? boxRes : []) {
       for (const order of r.orders) {
         if (r.found && r.found[order]) continue;
         r.found = r.found || {};
@@ -736,7 +785,7 @@ details.more > summary { cursor: pointer; font-size: .9rem; color: var(--muted);
 
     // 4) format
     prog('Собираю заявку…');
-    const text = formatRequest({ shop, template, boxRes, W, manual, rulesHasTemplate: !!template });
+    const text = formatRequest({ shop, template, boxRes, W, manual, rulesHasTemplate: !!template, rulesText });
     return { text, warnings: W, manual, sources, boxRes, topic, template };
   }
 
@@ -755,7 +804,7 @@ details.more > summary { cursor: pointer; font-size: .9rem; color: var(--muted);
       const elsewhere = s.items.some(p => {
         if (p.post_type === 'reply' || p.post_id || r.posts.includes(p.id)) return false;
         const h = parseShippingHeader(shop, (p.text || '').split('\n')[0]);
-        return h && targetLinesInShipping(p.text || '', target).entries.some(e => e.orders.includes(m));
+        return h && targetLinesInShipping(p.text || '', target, shop).entries.some(e => e.orders.includes(m));
       });
       if (elsewhere) continue;
       return { order: m, posts: g.posts, idents: g.idents, flags: g.flags };
@@ -872,12 +921,12 @@ details.more > summary { cursor: pointer; font-size: .9rem; color: var(--muted);
     return out;
   }
 
-  function formatRequest({ shop, template, boxRes: allBoxes, W, manual }) {
+  function formatRequest({ shop, template, boxRes: allBoxes, W, manual, rulesText }) {
     for (const r of allBoxes.filter(r => r.wrongAdmin)) manual.push(`Коробка ${r.label} у администратора ${r.wrongAdmin} — нужна отдельная заявка.`);
     const boxRes = allBoxes.filter(r => !r.wrongAdmin);
     if (!boxRes.length) return '[нет коробок этого администратора — заявка не составлена]';
     const boxList = boxRes.map(r => shop.boxLabel(r.box)).join(', ');
-    for (const r of boxRes) for (const o of r.orders) {
+    if (!shop.noPaymentLinks) for (const r of boxRes) for (const o of r.orders) {
       const f = r.found && r.found[o];
       if (!f || (f.missing && !f.suggest)) manual.push(`Добавьте ссылку на оплату #${o} (${r.label}).`);
     }
@@ -889,6 +938,7 @@ details.more > summary { cursor: pointer; font-size: .9rem; color: var(--muted);
       for (const r of boxRes) {
         if (multi) lines.push(`${shop.boxLabel(r.box)}:`);
         if (!r.orders.length) { lines.push(`[проверить вручную: записи в ${r.label} не найдены]`); continue; }
+        if (shop.noPaymentLinks) { lines.push(r.orders.map(orderLabel).join(', ')); continue; }   // "#кит630, #кит632"
         lines.push(...orderLines(shop, r, needsListId, manual));
       }
       return lines;
@@ -911,7 +961,7 @@ details.more > summary { cursor: pointer; font-size: .9rem; color: var(--muted);
       else if (it.type === 'defects') body.push('нет');
       else if (it.type === 'packaging') body.push('нет');
       else if (it.type === 'shipping') {
-        const m = shippingMethods(it.text);
+        const m = shippingMethods(it.text) || methodsFromRules(rulesText);
         body.push(m ? m.join('/') : 'способ доставки');
         manual.push('Выберите службу доставки' + (m ? ` (${m.join('/')})` : '') + '.');
       } else if (it.type === 'photo') { body.push('+'); }
@@ -923,7 +973,7 @@ details.more > summary { cursor: pointer; font-size: .9rem; color: var(--muted);
       if (hasPhoto && it.type !== 'photo') { body.push('+'); }
       if (hasPhoto) manual.push(`Прикрепите фото/скриншоты к заявке (пункт ${it.num} шаблона).`);
       if (it.type === 'info' && !body.length) continue;
-      if (body.length === 1 && !/\n/.test(body[0]) && !hasOrderish) out.push(`${it.num}. ${body[0]}`);
+      if (body.length === 1 && !/\n/.test(body[0]) && (!hasOrderish || shop.noPaymentLinks)) out.push(`${it.num}. ${body[0]}`);
       else { out.push(`${it.num}.`); out.push(...body); }
     }
     return out.join('\n');
@@ -1143,7 +1193,7 @@ details.more > summary { cursor: pointer; font-size: .9rem; color: var(--muted);
   }
 
   const api = {
-    stripVS, norm, findTargetInLine, extractIdentifier, ordersInLine, parsePaymentHeader, headerCovers,
+    stripVS, norm, emKey, methodsFromRules, findTargetInLine, extractIdentifier, ordersInLine, parsePaymentHeader, headerCovers,
     sectionOrders, targetEntriesForOrder, parseShippingHeader, targetLinesInShipping, parseBoxes,
     boxesHeldInRules, parseTemplate, classifyItem, shippingMethods, makeThrottled, generate, formatRequest, postLink, parseOrderComment, orderHeader, positionsFromLine
   };
@@ -1273,6 +1323,97 @@ details.more > summary { cursor: pointer; font-size: .9rem; color: var(--muted);
   if (typeof module !== 'undefined' && module.exports) module.exports = shop;
 })(typeof window !== 'undefined' ? window : globalThis);
 
+/* Shop config: ": сладкая зефирка" (VK tweeie1, club229926026).
+ * Wall-based like ck, but:
+ *  - order numbers carry their country: "#кит630", "#кор1566", "#яп21" (a Korean box can hold #яп orders);
+ *  - the box shipping-payment posts are tagged "#оплатадоставки_tweeie #китайскаякоробка9", name the admin in the
+ *    body ("коробка приехала к 🐈", ":: админ 🧝🏻‍♀"), and list each person's orders on the lines under their entry:
+ *      "21. [id123|@someone] - 3к - 330р\n#кит630 - 2к\n#кит632 - 1к";
+ *  - a "доплата" post for extra orders carries the same box tag;
+ *  - the receipt post "китайская коробка #9 получена … ☆админ 🐈" says the box is with the admin;
+ *  - the request template asks only for the order numbers (no payment links).
+ */
+(function (root) {
+  'use strict';
+  const COUNTRY_ALIASES = {
+    'кор': ['кор', 'корея', 'корейская', 'корейск', 'kor'],
+    'кит': ['кит', 'китай', 'китайская', 'китайск', 'chn'],
+    'яп': ['яп', 'японская', 'японск', 'япония', 'jp'],
+  };
+  const ADJ = { 'кор': 'корейская', 'кит': 'китайская', 'яп': 'японская' };
+  const words = Object.values(COUNTRY_ALIASES).flat().sort((a, b) => b.length - a.length);
+  const countryOf = (word) => {
+    const w = String(word || '').toLowerCase();
+    for (const [code, al] of Object.entries(COUNTRY_ALIASES)) if (al.some(a => w === a || (a.length > 2 && w.startsWith(a)))) return code;
+    return null;
+  };
+  const strip = s => String(s || '').replace(/[︎️‍]/g, '');
+  const EMOJI = /\p{Extended_Pictographic}(?:\p{Emoji_Modifier}|‍\p{Extended_Pictographic}|[♀♂])*/u;
+
+  const shop = {
+    key: 'tweeie229926026',
+    name: 'сладкая зефирка (tweeie)',
+    groupId: 229926026,
+    linkDomain: 'vk.ru',
+    countryWordRe: words.join('|'),
+    countryOf,
+    boxTag: (country, num) => `#${ADJ[country]}коробка${num}`,
+    boxLabel: (b) => `${b.num} ${b.country} коробка`,
+    // the template asks only for order numbers: no payment-post lookups
+    noPaymentLinks: true,
+    // the rules have no "boxes at the admin" list (only an example "2. 1 кит коробка")
+    heldList: false,
+    // photos: a handwritten note "#кит630" on each, album sorted by order number
+    photoMode: 'seq',
+    // "#кит630" -> "кит630"
+    orderRe: /#\s*(кор|кит|яп)\s*(\d+)/gi,
+    orderToken: m => m[1].toLowerCase() + m[2],
+    // the recipient's orders are on the lines under her entry, up to the next entry or a blank line
+    ordersBelowEntry: true,
+    shippingTopic: {
+      include: /доставк/i,
+      exclude: /раздач|консолидац|самовывоз|совместн|встреч/i,
+    },
+    shipping: {
+      // only used to tell shipping posts from other posts; parseShippingPost does the real work
+      headerRe: /#оплатадоставки_tweeie|оплата\s+дс\s+до\s+рф/i,
+    },
+    // whole post -> {country, num, emoji, part} or null
+    parseShippingPost(text) {
+      const t = strip(text);
+      if (!/#оплатадоставки_tweeie/i.test(t)) return null;
+      if (/оплата\s+дс\s+до\s+(кор|кит|яп)/i.test(t)) return null;          // an earlier leg (e.g. Japan -> Korea), not to Russia
+      const m = t.match(/#(корейская|китайская|японская)коробка\s*(\d+)/i);
+      if (!m) return null;
+      const raw = String(text || '');
+      const em = raw.match(new RegExp('(?:едет|приехал[аи]?|прибыл[аи]?)\\s+к\\s*(' + EMOJI.source + ')', 'u')) ||
+                 raw.match(new RegExp('админ\\S*\\s*(' + EMOJI.source + ')', 'u'));
+      const part = (t.match(/(\d+)\s*часть/i) || t.match(/часть\s*(\d+)/i) || [])[1] || null;
+      return { country: countryOf(m[1]), num: +m[2], emoji: em ? em[1] : null, part, extra: /доплат/i.test(t) };
+    },
+    payment: {
+      // "── оплата ⋆˚꩜｡ 🪷 ｡𖦹°‧ #кит630 ──"
+      headerRe: /оплата[^#\n]*#\s*(кор|кит|яп)\s*\d+/i,
+      headerCut: /$^/,
+    },
+    // "китайская коробка #9 получена 🌠 / ☆админ 🐈 / ☆альбом с полученным:: …album-229926026_314064535"
+    receipt: {
+      query: b => `${ADJ[b.country]} коробка #${b.num} получена`,
+      parse(text) {
+        const t = strip(text);
+        const m = t.match(/(корейская|китайская|японская)\s+коробка\s*[#№]\s*(\d+)\s+получена/i);
+        if (!m) return null;
+        const em = String(text || '').match(new RegExp('админ\\S*\\s*(' + EMOJI.source + ')', 'u'));
+        const ids = [...t.matchAll(/album-\d+_(\d+)(?!\d|\.\.\.)/g)].map(x => x[1]).sort((a, b) => b.length - a.length);
+        return { country: countryOf(m[1]), num: +m[2], emoji: em ? em[1] : null, albumId: ids.length ? +ids[0] : null };
+      },
+    },
+  };
+  const SHOPS = (root.SHIP_SHOPS = root.SHIP_SHOPS || {});
+  SHOPS[shop.key] = shop;
+  if (typeof module !== 'undefined' && module.exports) module.exports = shop;
+})(typeof window !== 'undefined' ? window : globalThis);
+
 </script>
 <script>
 /* K-pipping — photo finder.
@@ -1313,6 +1454,9 @@ details.more > summary { cursor: pointer; font-size: .9rem; color: var(--muted);
   // Returns {country, num, part, emojiPrefix} or null.
   function parseAlbumTitle(title) {
     const t = norm(title).replace(/[︎️‍]/g, '');
+    // "🐈|китайская коробка #9", "🧝🏻‍♀️| корейская коробка №14"
+    let n = t.match(/(корейск|китайск|японск|тайск)\S*\s+коробк\S*\s*(?:#|№|n°|no\.?)\s*(\d+)/);
+    if (n) return { country: { 'корейск': 'кор', 'китайск': 'кит', 'японск': 'яп', 'тайск': 'тай' }[n[1]], num: +n[2], part: null };
     // short form: "кор7.2 (вторая часть ...)"
     let m = t.match(/(кор|кит|тай|яп)\s*(\d+)(?:\.(\d+))?/);
     if (m && !/коробк/.test(t.slice(0, m.index))) return { country: m[1], num: +m[2], part: m[3] ? +m[3] : null };
@@ -1443,7 +1587,12 @@ details.more > summary { cursor: pointer; font-size: .9rem; color: var(--muted);
       if (!lab) { onStatus && onStatus('Загружаю распознавание подписей…'); lab = await Tesseract.createWorker('rus', 1, { workerBlobURL: true }); await lab.setParameters({ tessedit_pageseg_mode: '7', tessedit_char_whitelist: RUS_WHITELIST }); }
       return lab;
     }
-    return { digits, russian, labels, async close() { for (const w of [dig, rus, lab]) if (w) await w.terminate(); dig = rus = lab = null; } };
+    let hw = null;
+    async function hand() {
+      if (!hw) { onStatus && onStatus('Загружаю распознавание надписей…'); hw = await Tesseract.createWorker('rus', 1, { workerBlobURL: true }); await hw.setParameters({ tessedit_pageseg_mode: '7', tessedit_char_whitelist: '#киторяп0123456789' }); }
+      return hw;
+    }
+    return { digits, russian, labels, hand, async close() { for (const w of [dig, rus, lab, hw]) if (w) await w.terminate(); dig = rus = lab = hw = null; } };
   }
 
   // Normalise OCR text to an order token: "4076" or "колл284" / "колл308.4"
@@ -1712,6 +1861,196 @@ details.more > summary { cursor: pointer; font-size: .9rem; color: var(--muted);
    * boxes: [{box:{country,num}, label, orders:[mine], known:Set(all orders in the box)}]
    * cache: object persisted by the caller: photoId -> tokens
    */
+  // ---------- handwritten "#кит630" notes (tweeie) ----------
+  // Ink = pixels clearly darker than their surroundings where the surroundings are bright (paper),
+  // grouped into glyph-sized blobs and then into words of 4..10 glyphs.
+  function inkWords(ctx, W, H, p) {
+    const N = W * H; const d = ctx.getImageData(0, 0, W, H).data;
+    const lum = new Float32Array(N);
+    for (let i = 0, j = 0; j < N; i += 4, j++) lum[j] = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
+    const R = p.r, S = new Float64Array((W + 1) * (H + 1));
+    for (let y = 0; y < H; y++) { let row = 0; for (let x = 0; x < W; x++) { row += lum[y * W + x]; S[(y + 1) * (W + 1) + x + 1] = S[y * (W + 1) + x + 1] + row; } }
+    const m = new Uint8Array(N);
+    for (let y = 0; y < H; y++) {
+      const y0 = Math.max(0, y - R), y1 = Math.min(H, y + R + 1);
+      for (let x = 0; x < W; x++) {
+        const x0 = Math.max(0, x - R), x1 = Math.min(W, x + R + 1);
+        const mean = (S[y1 * (W + 1) + x1] - S[y0 * (W + 1) + x1] - S[y1 * (W + 1) + x0] + S[y0 * (W + 1) + x0]) / ((x1 - x0) * (y1 - y0));
+        const j = y * W + x; m[j] = (mean > p.bg && lum[j] < mean - p.d) ? 1 : 0;
+      }
+    }
+    const lab = new Int32Array(N); const comps = []; const st = []; let n = 0;
+    for (let q0 = 0; q0 < N; q0++) {
+      if (!m[q0] || lab[q0]) continue;
+      n++; let x0 = W, y0 = H, x1 = 0, y1 = 0, cnt = 0; st.push(q0); lab[q0] = n;
+      while (st.length) {
+        const q = st.pop(), qx = q % W, qy = (q / W) | 0; cnt++;
+        if (qx < x0) x0 = qx; if (qx > x1) x1 = qx; if (qy < y0) y0 = qy; if (qy > y1) y1 = qy;
+        if (qx > 0 && m[q - 1] && !lab[q - 1]) { lab[q - 1] = n; st.push(q - 1); }
+        if (qx < W - 1 && m[q + 1] && !lab[q + 1]) { lab[q + 1] = n; st.push(q + 1); }
+        if (qy > 0 && m[q - W] && !lab[q - W]) { lab[q - W] = n; st.push(q - W); }
+        if (qy < H - 1 && m[q + W] && !lab[q + W]) { lab[q + W] = n; st.push(q + W); }
+      }
+      comps.push({ x0, y0, x1, y1, w: x1 - x0 + 1, h: y1 - y0 + 1, cnt });
+    }
+    // handwriting strokes: thin (low fill), glyph-sized
+    const glyphs = comps.filter(o => o.h >= H * 0.018 && o.h <= H * 0.12 && o.w <= o.h * 2.2 && o.cnt >= 12 && o.cnt / (o.w * o.h) < 0.6).sort((a, b) => a.x0 - b.x0);
+    const words = [];
+    for (const g of glyphs) {
+      const cy = (g.y0 + g.y1) / 2;
+      const L = words.find(l => Math.abs(l.cy - cy) < Math.max(l.h, g.h) * 0.55 && g.x0 - l.x1 < Math.max(l.h, g.h) * 1.5 && g.x0 >= l.x1 - g.h * 0.5);
+      if (L) { L.n++; L.x1 = Math.max(L.x1, g.x1); L.y0 = Math.min(L.y0, g.y0); L.y1 = Math.max(L.y1, g.y1); L.cy = (L.y0 + L.y1) / 2; L.h = L.y1 - L.y0; }
+      else words.push({ n: 1, x0: g.x0, x1: g.x1, y0: g.y0, y1: g.y1, cy, h: g.h });
+    }
+    return words.filter(w => w.n >= 3 && w.n <= 12 && (w.x1 - w.x0) >= w.h * 1.8 && (w.x1 - w.x0) <= w.h * 12).sort((a, b) => (b.x1 - b.x0) * b.h - (a.x1 - a.x0) * a.h).slice(0, 5);
+  }
+  function cropWord(img, w, k, targetH) {
+    const pad = w.h * 0.35, padX = w.h * 0.8;
+    const sx = Math.max(0, (w.x0 - padX) / k), sy = Math.max(0, (w.y0 - pad) / k);
+    const sw = Math.min(img.width - sx, (w.x1 - w.x0 + 2 * padX) / k), sh = Math.min(img.height - sy, (w.y1 - w.y0 + 2 * pad) / k);
+    const s = targetH / sh, c = document.createElement('canvas');
+    c.width = Math.max(1, Math.round(sw * s)); c.height = Math.max(1, Math.round(sh * s));
+    const x = c.getContext('2d'); x.filter = 'grayscale(1) contrast(1.6)'; x.drawImage(img, sx, sy, sw, sh, 0, 0, c.width, c.height);
+    return c;
+  }
+  const HAND_PASSES = [{ r: 18, bg: 150, d: 45 }, { r: 24, bg: 130, d: 35 }];
+  // -> numbers read on the photo (as written after the country letters: "#кит630" -> 630)
+  async function readHandNumbers(reader, img) {
+    const k = Math.min(1, 900 / img.width), W = Math.round(img.width * k), H = Math.round(img.height * k);
+    const c = document.createElement('canvas'); c.width = W; c.height = H; const ctx = c.getContext('2d'); ctx.drawImage(img, 0, 0, W, H);
+    const w = await reader.hand();
+    const nums = [], texts = [];
+    for (const p of HAND_PASSES) {
+      for (const word of inkWords(ctx, W, H, p)) {
+        for (const h of [72, 110]) {
+          const r = await w.recognize(cropWord(img, word, k, h));
+          const t = (r.data.text || '').replace(/\s+/g, '');
+          texts.push(t);
+          const m = t.match(/(?:#|к|и|т|о|р|я|п)(\d{2,4})(?!\d)/) || t.match(/^(\d{2,4})$/);
+          if (m && !nums.includes(+m[1])) nums.push(+m[1]);
+          if (m) break;
+        }
+      }
+      if (nums.length) break;
+    }
+    return { nums, texts };
+  }
+
+  // ======================================================================
+  // Sequence mode (tweeie): handwritten notes "#кит630" that OCR reads only now and then, in an album sorted by
+  // order number. Each photo gets the box's order numbers read on it; the numbers that keep rising along the album
+  // (longest non-decreasing run) are anchors, and a photo between two anchors belongs to an order between them.
+  // ======================================================================
+  const numOf = tok => +String(tok).replace(/\D/g, '');
+  // reads: [{i, nums:[...]}] for the photos read so far (album index i); known: the box's order tokens
+  function sequenceAnchors(reads) {
+    const pts = [];
+    for (const r of reads) for (const v of new Set(r.nums)) pts.push({ i: r.i, v });
+    pts.sort((a, b) => a.i - b.i || a.v - b.v);
+    // longest chain with rising photo index and non-decreasing number; one number per photo
+    const best = pts.map(() => 1), prev = pts.map(() => -1);
+    for (let a = 0; a < pts.length; a++) for (let b = 0; b < a; b++)
+      if (pts[b].i < pts[a].i && pts[b].v <= pts[a].v && best[b] + 1 > best[a]) { best[a] = best[b] + 1; prev[a] = b; }
+    let end = -1; for (let a = 0; a < pts.length; a++) if (end < 0 || best[a] > best[end]) end = a;
+    const chain = []; for (let a = end; a >= 0; a = prev[a]) chain.unshift(pts[a]);
+    return chain;   // [{i, v}] by album index
+  }
+  // -> {sure:[i], maybe:[i], left, right} for one order token
+  function sequencePlace(tok, anchors, knownNums, nPhotos, isRead) {
+    const T = numOf(tok);
+    const direct = anchors.filter(a => a.v === T).map(a => a.i);
+    if (direct.length) return { sure: direct, maybe: [], how: 'read' };
+    let left = null, right = null;
+    for (const a of anchors) { if (a.v < T) left = a; else if (a.v > T && !right) right = a; }
+    const lo = left ? left.i : -1, hi = right ? right.i : nPhotos;
+    const between = [];
+    for (let i = lo + 1; i < hi; i++) if (!anchors.some(a => a.i === i)) between.push(i);
+    const kBetween = knownNums.filter(v => v > (left ? left.v : -Infinity) && v < (right ? right.v : Infinity));
+    if (!between.length) return { sure: [], maybe: [], how: 'none', left, right };
+    // as many photos as orders between the two anchors, and every one of them was looked at: one photo per order
+    if (left && right && between.length === kBetween.length && between.every(isRead)) return { sure: [between[kBetween.indexOf(T)]], maybe: [], how: 'order', left, right };
+    // many photos between: keep the few closest to where the order should be, counting along the orders between the anchors
+    let maybe = between;
+    if (between.length > 5) {
+      const k = kBetween.indexOf(T);
+      const est = k >= 0 ? lo + (k + 1) * (hi - lo) / (kBetween.length + 1) : (lo + hi) / 2;
+      maybe = [...between].sort((a, c) => Math.abs(a - est) - Math.abs(c - est)).slice(0, 5).sort((a, c) => a - c);
+    }
+    return { sure: [], maybe, how: 'between', left, right };
+  }
+
+  // Reads only the photos needed: probes where each order should be (the album runs in order-number order),
+  // narrows down to the photos between the nearest numbers below and above it, and reads those.
+  async function scanSequence({ b, res, photos, reader, cache, shouldStop, onRead }) {
+    const N = photos.length;
+    const known = [...(b.known || new Set(b.orders))];
+    const knownNums = [...new Set(known.map(numOf))].sort((x, y) => x - y);
+    const knownSet = new Set(knownNums);
+    const reads = new Map();   // album index -> numbers of the box read on it
+    let nRead = 0;
+    const item = i => ({ id: photos[i].id, thumb: bestUrl(photos[i], 400), full: bestUrl(photos[i], 2560) });
+    async function readAt(i) {
+      if (i < 0 || i >= N || reads.has(i)) return;
+      const p = photos[i];
+      let nums = cache['H' + p.id];
+      if (!nums) {
+        try { const img = await loadPhoto(p); nums = (await readHandNumbers(reader, img)).nums; cache['H' + p.id] = nums; }
+        catch (e) { nums = null; }
+      }
+      reads.set(i, (nums || []).filter(v => knownSet.has(v)));
+      nRead++; onRead(nRead);
+    }
+    const isRead = i => reads.has(i);
+    const anchorsNow = () => sequenceAnchors([...reads].map(([i, nums]) => ({ i, nums })));
+    const targets = [...b.orders].sort((x, y) => numOf(x) - numOf(y));
+    const found = new Map();   // order -> {sure:[i], maybe:[i], how, left, right}
+    for (const tok of targets) {
+      const T = numOf(tok);
+      if (!knownSet.has(T)) { found.set(tok, { sure: [], maybe: [], how: 'none' }); continue; }
+      const rank = knownNums.indexOf(T);
+      const est = Math.min(N - 1, Math.max(0, Math.round(rank / Math.max(1, knownNums.length - 1) * (N - 1))));
+      for (let d = -2; d <= 2; d++) await readAt(est + d);
+      let guard = 0;
+      for (;;) {
+        if (shouldStop() || ++guard > 60) break;
+        const A = anchorsNow();
+        const pl = sequencePlace(tok, A, knownNums, N, isRead);
+        if (pl.how === 'read') { found.set(tok, pl); break; }
+        const lo = pl.left ? pl.left.i : -1, hi = pl.right ? pl.right.i : N;
+        // no number below it read yet (or above): probe further out on that side
+        if (!pl.left && lo < 0) { const minRead = Math.min(...reads.keys()); if (minRead > 0) { const step = Math.max(3, Math.round((minRead) / 2)); let ok = false; for (let k = Math.max(0, minRead - step); k < minRead && !ok; k++) if (!reads.has(k)) { await readAt(k); ok = true; } if (ok) continue; } }
+        if (!pl.right && hi >= N) { const maxRead = Math.max(...reads.keys()); if (maxRead < N - 1) { const step = Math.max(3, Math.round((N - 1 - maxRead) / 2)); let ok = false; for (let k = Math.min(N - 1, maxRead + step); k > maxRead && !ok; k--) if (!reads.has(k)) { await readAt(k); ok = true; } if (ok) continue; } }
+        // bracketed: read every photo between the two anchors (wide gaps: probe the middle first)
+        const gap = []; for (let i = lo + 1; i < hi; i++) if (!reads.has(i)) gap.push(i);
+        if (!gap.length) { found.set(tok, pl); break; }
+        if (hi - lo > 12) { await readAt(gap[Math.floor(gap.length / 2)]); continue; }
+        for (const i of gap) await readAt(i);
+      }
+      if (!found.has(tok)) found.set(tok, sequencePlace(tok, anchorsNow(), knownNums, N, isRead));
+    }
+    // results
+    const A = anchorsNow();
+    const label = v => (b.box && b.box.country ? '#' + (known.find(k => numOf(k) === v) || v) : '#' + v);
+    for (const tok of targets) {
+      const pl = found.get(tok);
+      for (const i of pl.sure) {
+        const m = res.matches.find(x => x.id === photos[i].id);
+        if (m) { if (!m.orders.includes(tok)) m.orders.push(tok); }
+        else res.matches.push({ ...item(i), orders: [tok], how: pl.how === 'order' ? 'order' : 'read' });
+        // unlabelled photos right after it, before the next number of the box: more photos of the same order
+        const T = numOf(tok);
+        const next = A.find(a => a.i > i);
+        if (next && !knownNums.some(v => v > T && v < next.v)) for (let j = i + 1; j < next.i; j++) if (reads.has(j) && !reads.get(j).length) (res.maybe = res.maybe || []).push({ ...item(j), orders: [tok], near: label(T) });
+      }
+      for (const i of pl.maybe) (res.maybe = res.maybe || []).push({ ...item(i), orders: [tok], between: [pl.left ? label(pl.left.v) : 'началом альбома', pl.right ? label(pl.right.v) : 'концом альбома'] });
+    }
+    res.scanned = nRead;
+    res.readCount = nRead;
+    res.missing = b.orders.filter(o => !res.matches.some(m => m.orders.includes(o)));
+    res.maybeOnly = res.missing.filter(o => (res.maybe || []).some(m => m.orders.includes(o)));
+    res.seq = true;
+  }
+
   async function scan({ api, shop, adminEmoji, boxes, Tesseract, cache = {}, onProgress = () => {}, shouldStop = () => false }) {
     // onProgress(message, info) — info = { done, total, avgMs, remainingMs } once photos are being read
     const out = { boxes: [], warnings: [] };
@@ -1742,6 +2081,15 @@ details.more > summary { cursor: pointer; font-size: .9rem; color: var(--muted);
       let done = 0, avgMs = null;
       const remainingUncached = () => work.reduce((n, w) => n + w.photos.slice(w.res.scanned).filter(p => !(w.b.mode === 'labels' ? cache['L' + p.id] : cache[p.id])).length, 0);
       for (const { b, res, photos } of work) {
+        if (b.mode === 'seq') {
+          const t0 = Date.now();
+          await scanSequence({ b, res, photos, reader, cache, shouldStop, onRead: (n) => {
+            done++; const ms = (Date.now() - t0) / Math.max(1, n); avgMs = ms;
+            onProgress(`${b.label}: прочитано ${n} фото из ${photos.length} (ищу ваши номера по порядку в альбоме)`, { done, total, avgMs, remainingMs: null });
+          } });
+          if (shouldStop()) { out.stopped = true; break; }
+          continue;
+        }
         let prev = null;   // last labelled photo in this album (labels mode)
         for (const p of photos) {
           if (shouldStop()) { out.stopped = true; break; }
@@ -1802,7 +2150,7 @@ details.more > summary { cursor: pointer; font-size: .9rem; color: var(--muted);
     return out;
   }
 
-  const api = { isDivider, chipRegions, readLabels, labelScore, classifyLabel, rankLabel, parseAlbumTitle, parseOrdinalWords, findAlbums, tokenFromDigits, tokenFromRussian, fuzzyKnown, tokenMatchesOrder, readPhoto, createReader, loadImage, bestUrl, scan };
+  const api = { inkWords, readHandNumbers, scanSequence, sequenceAnchors, sequencePlace, isDivider, chipRegions, readLabels, labelScore, classifyLabel, rankLabel, parseAlbumTitle, parseOrdinalWords, findAlbums, tokenFromDigits, tokenFromRussian, fuzzyKnown, tokenMatchesOrder, readPhoto, createReader, loadImage, bestUrl, scan };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.ShipPhotos = api;
 })(typeof window !== 'undefined' ? window : globalThis);
@@ -1911,8 +2259,9 @@ details.more > summary { cursor: pointer; font-size: .9rem; color: var(--muted);
       for (const t of r.items) {
         if (!sh.shippingTopic.include.test(t.title) || sh.shippingTopic.exclude.test(t.title)) continue;
         // admin emojis in the title: "★ доставка 🐱", "♡ доставка г. челябинск настя 🐥", "доставка админки 🐯/🦇"
-        const ems = C.stripVS(t.title).match(/\p{Extended_Pictographic}/gu) || [];
-        for (const em of ems) if (!/[★☆♡]/.test(em) && !list.some(x => x.emoji === em)) list.push({ emoji: em, title: t.title });
+        // whole emojis as written, so "🧝🏻‍♀️" stays one chip (not "🧝" and "♀")
+        const ems = t.title.match(/\p{Extended_Pictographic}\ufe0f?(?:\p{Emoji_Modifier}|\u200d(?:\p{Extended_Pictographic}|[\u2640\u2642])\ufe0f?)*/gu) || [];
+        for (const em of ems) if (!/^[★☆♡♀♂]/.test(em) && !list.some(x => C.emKey(x.emoji) === C.emKey(em))) list.push({ emoji: em, title: t.title });
       }
       S.adminCache[S.shopKey] = { t: Date.now(), list }; save(); renderAdmins();
       st.textContent = list.length ? '' : 'Обсуждения доставки не найдены.';
@@ -2055,18 +2404,19 @@ details.more > summary { cursor: pointer; font-size: .9rem; color: var(--muted);
       const sec = el('div', { style: 'display:grid;gap:8px' }, head);
       const found = b.orders.filter(o => !b.missing.includes(o));
       const was = o => (res.typo || {})[b.box.country + b.box.num + ':' + o];
-      const ord = o => (/^(\d|колл)/.test(o) ? '#' : '') + o;
+      const ord = o => (/^(\d|колл|кор\d|кит\d|яп\d)/.test(o) ? '#' : '') + o;
       const maybeOnly = b.maybeOnly || [];
       sec.append(el('div', { class: 'chipline' },
         found.map(o => el('span', { class: 'pill' }, ord(o) + ' ✓' + (was(o) ? ` (в посте доставки #${was(o)} — фото подтверждает #${o})` : ''))),
         maybeOnly.map(o => el('span', { class: 'pill maybe' }, ord(o) + ' — проверьте «возможно»')),
         b.missing.filter(o => !maybeOnly.includes(o)).map(o => el('span', { class: 'pill miss' }, ord(o) + ' — нет фото' + (was(o) ? ` (в посте доставки #${was(o)})` : '')))));
-      const cap = m => m.near ? `без подписи, после «${m.near}» → ${m.orders.join(', ')}` : (m.labels && m.labels.length) ? `${m.labels[0]} → ${m.orders.join(', ')}` : b.box.country + b.box.num + ' ' + m.orders.map(ord).join(' ');
+      const cap = m => m.between ? `между ${m.between[0]} и ${m.between[1]} → ${m.orders.map(ord).join(', ')}` : m.how === 'order' ? `${m.orders.map(ord).join(', ')} (по порядку в альбоме)` : m.near ? `без подписи, после «${m.near}» → ${m.orders.map(ord).join(', ')}` : (m.labels && m.labels.length) ? `${m.labels[0]} → ${m.orders.join(', ')}` : b.box.country + b.box.num + ' ' + m.orders.map(ord).join(' ');
       if (b.matches.length) sec.append(el('div', { class: 'grid' }, b.matches.map(m => photoTile(m, cap(m), m.fuzzy, true))));
       if ((b.maybe || []).length) sec.append(el('div', { style: 'display:grid;gap:6px' },
-        el('span', { class: 'hint' }, `Возможно ваши (${b.maybe.length}): подпись похожа, но не уверен, или фото без подписи сразу после вашего. Отметьте нужные.`),
+        el('span', { class: 'hint' }, b.seq ? `Возможно ваши (${b.maybe.length}): номер на фото не прочитался, но по порядку в альбоме ваш разбор где-то здесь. Отметьте нужные.`
+          : `Возможно ваши (${b.maybe.length}): подпись похожа, но не уверен, или фото без подписи сразу после вашего. Отметьте нужные.`),
         el('div', { class: 'grid' }, b.maybe.map(m => photoTile(m, cap(m), true, false)))));
-      if (b.total) sec.append(el('span', { class: 'hint' }, `Просмотрено ${b.scanned} из ${b.total} фото.`));
+      if (b.total) sec.append(el('span', { class: 'hint' }, b.seq ? `Прочитано ${b.scanned} из ${b.total} фото — остальные не понадобились: альбом идёт по порядку номеров.` : `Просмотрено ${b.scanned} из ${b.total} фото.`));
       if (b.unread.length) sec.append(el('details', { class: 'more' },
         el('summary', {}, `${res.labelMode ? 'Подпись не прочитана' : 'Номер не прочитан'} на ${b.unread.length} фото — посмотрите, нет ли там ваших`),
         el('div', { class: 'grid', style: 'margin-top:8px' }, b.unread.map(u => photoTile(u, 'фото ' + u.id, true, false)))));
@@ -2110,6 +2460,8 @@ details.more > summary { cursor: pointer; font-size: .9rem; color: var(--muted);
         const orders = b.orders.map(o => o.name);
         return { box: b.box, label: shop().boxLabel(b.box), orders, known: new Set([...(b.allOrders || []), ...orders]), albumIds: b.albumId ? [b.albumId] : null, mode: 'labels' };
       }
+      if (shop().photoMode === 'seq')   // handwritten "#кит630" notes, album in order-number order
+        return { box: b.box, label: shop().boxLabel(b.box), orders: b.orders, known: new Set([...(b.allOrders || []), ...b.orders]), albumIds: b.albumId ? [b.albumId] : null, mode: 'seq' };
       const orders = b.orders.map(o => { const sg = b.found && b.found[o] && b.found[o].suggest; if (sg) { typo[b.box.country + b.box.num + ':' + sg.order] = o; return sg.order; } return o; });
       return { box: b.box, label: shop().boxLabel(b.box), orders, known: new Set([...(b.allOrders || []), ...orders]) };
     });
