@@ -501,6 +501,7 @@ details.more > summary { cursor: pointer; font-size: .9rem; color: var(--muted);
   function classifyItem(text) {
     const t = norm(text);
     if (/номер коробк|коробк/.test(t) && !/разбор|оплат/.test(t)) return 'box';
+    if (/^номер коробк/.test(t) && !/разбор/.test(t)) return 'box';        // "номер коробки, ссылка на оплату доставки до РФ + порядковый номер"
     if (/дефект|фото\s+дф/.test(t)) return 'defects';
     // "фото ОБВЕДЕННОГО стаффа ... (виден номер разбора)" is a photo request, not an order field
     if (/^(прикрепите\s+)?(фото|скрин)/.test(t) || /прикрепите\s+(фото|скрин)/.test(t)) return 'photo';
@@ -531,6 +532,11 @@ details.more > summary { cursor: pointer; font-size: .9rem; color: var(--muted);
         let j = i + 1;
         while (j < lines.length && !lines[j].trim()) j++;
         if (j < lines.length && ITEM_RE.test(lines[j].trim()) && items.length) { i = j - 1; continue; }
+        // "❗3.1 ЕСЛИ НА ВАС ПЕРЕПИСАЛИ СТАФФ…" notes after a blank line, then the template goes on with "4. …"
+        if (items.length && j < lines.length && /^[❗❕!]/.test(lines[j].trim())) {
+          let k = j; while (k < lines.length && k < j + 8 && (!lines[k].trim() || /^[❗❕!]/.test(lines[k].trim()))) k++;
+          if (k < lines.length && ITEM_RE.test(lines[k].trim())) { i = j - 1; continue; }
+        }
         if (items.length) break; else continue;
       }
       // "1.номер коробки", "3.1 ссылка на подбор", "ВАЖНО 8. прописывайте…"
@@ -549,6 +555,7 @@ details.more > summary { cursor: pointer; font-size: .9rem; color: var(--muted);
       it.text = it.text || '';
       it.subTypes = it.subs.map(s => /^[❗❕!]/.test(s) ? 'info' : classifyItem(s));
       if (it.type === 'defects' || it.type === 'info') it.subTypes = it.subTypes.map(() => 'info');
+      it.boxPayment = it.type === 'box' && /оплат\S*\s+доставк/i.test(it.text);
       it.needsListId = /порядков\S* номер|номер в оплате|ваш номер/i.test(it.text + ' ' + it.subs.join(' '));
       it.mentionsLottery = /лотере|замен|подбор/i.test(it.text + ' ' + it.subs.join(' '));
     }
@@ -1005,10 +1012,12 @@ details.more > summary { cursor: pointer; font-size: .9rem; color: var(--muted);
     const t = l.trim();
     return t && t.length <= 30 && !/\[|@|https?:|\p{Extended_Pictographic}|^(статус|оплата)|можно забрать|отсрочка|[‼❗❕]/iu.test(t) && !/^\d+([,\s-]+\d+)*$/.test(t);
   };
-  function parseOrderComment(text, target) {
+  function parseOrderComment(text, target, shop) {
     const lines = stripVS(text).split('\n');
     const head = orderHeader(lines[0] || '');
-    const res = { name: head.name, emoji: head.emoji, positions: [], links: [], payInDM: false, status: null, hits: 0, ambiguous: [], namesakes: [] };
+    const named = shop && shop.orderName ? shop.orderName(text) : null;
+    if (named) Object.assign(head, { name: named.name });
+    const res = { name: head.name, emoji: head.emoji, positions: [], links: [], payInDM: false, status: null, hits: 0, ambiguous: [], namesakes: [], ...(named ? { kind: named.kind, num: named.num } : {}) };
     let inPay = false, section = null;
     const bySection = [];
     lines.forEach((l, i) => {
@@ -1020,7 +1029,7 @@ details.more > summary { cursor: pointer; font-size: .9rem; color: var(--muted);
       const hit = findTargetInLine(l, target);
       if (hit.status === 'match') {
         res.hits++;
-        const p = positionsFromLine(l, hit);
+        const p = shop && shop.positionsFromLine ? shop.positionsFromLine(l, hit) : positionsFromLine(l, hit);
         let g = bySection.find(x => x.section === section);
         if (!g) { g = { section, items: [] }; bySection.push(g); }
         if (p) g.items.push(p);
@@ -1055,8 +1064,10 @@ details.more > summary { cursor: pointer; font-size: .9rem; color: var(--muted);
     try {
       const cands = topics.filter(t => shop.shippingTopic.include.test(t.title) && stripVS(t.title).includes(admin));
       const primary = cands.filter(t => !shop.shippingTopic.exclude.test(t.title));
-      let topic = primary[0] || null;
-      if (primary.length > 1) W.push({ level: 'error', text: `Найдено несколько обсуждений доставки для ${admin}. Выбрал первое, проверьте:`, links: primary.map(t => ({ label: t.title, url: topicUrl(t) })) });
+      // several ("ДОСТАВКА ИЗ ДМИТРОВА [1] 🦀", "… [2] 🦀"): the newest one holds the current rules
+      const newest = [...primary].sort((a, b) => b.id - a.id);
+      let topic = newest[0] || null;
+      if (primary.length > 1) W.push({ level: 'info', text: `Для ${admin} несколько обсуждений доставки — взял самое новое «${topic.title}».`, links: newest.map(t => ({ label: t.title, url: topicUrl(t) })) });
       if (!topic) W.push({ level: 'error', text: `Не найдено обсуждение доставки для администратора ${admin}. Заявка будет без шаблона.` });
       const other = cands.filter(t => shop.shippingTopic.exclude.test(t.title));
       if (other.length) W.push({ level: 'info', text: `Есть и другие обсуждения с ${admin} (не использованы): ${other.map(t => t.title).join('; ')}` });
@@ -1076,21 +1087,40 @@ details.more > summary { cursor: pointer; font-size: .9rem; color: var(--muted);
       try {
         // 1) receipt post: who has the box, which album
         prog(`${label}: ищу пост получения…`);
-        const q = `${b.num} ${shop.shortWord[b.country]} коробка получена`;
-        const s = cache['ws:' + q] || (cache['ws:' + q] = await api('wall.search', { owner_id: -shop.groupId, query: q, count: 30 }));
-        const receipts = s.items.filter(p => p.post_type !== 'reply' && !p.post_id).map(p => ({ p, h: shop.parseReceipt(p.text || '') })).filter(x => x.h && x.h.country === b.country && x.h.num === b.num);
+        const queries = shop.receiptQueries ? shop.receiptQueries(b) : [`${b.num} ${shop.shortWord[b.country]} коробка получена`];
+        let receipts = [];
+        for (const q of queries) {
+          const s = cache['ws:' + q] || (cache['ws:' + q] = await api('wall.search', { owner_id: -shop.groupId, query: q, count: 30 }));
+          for (const p of s.items.filter(p => p.post_type !== 'reply' && !p.post_id)) {
+            const h = shop.parseReceipt(p.text || '');
+            if (h && h.country === b.country && h.num === b.num && !receipts.some(x => x.p.id === p.id)) receipts.push({ p, h });
+          }
+        }
+        // several posts about one box ("админка получила…", "обсуждение открыто…"): pool what they say
+        if (receipts.length > 1) {
+          const pool = { ...receipts[0].h };
+          for (const x of receipts.slice(1)) { pool.emoji = pool.emoji || x.h.emoji; pool.albumId = pool.albumId || x.h.albumId; pool.topicIds = [...new Set([...(pool.topicIds || []), ...(x.h.topicIds || [])])]; }
+          receipts = [{ ...receipts[0], h: pool, all: receipts }];
+        }
+        // the admin of the box from the delivery topic the receipt links ("ДОСТАВКА ИЗ МОСКВЫ 🦭")
+        if (receipts.length && !receipts[0].h.emoji && (receipts[0].h.topicIds || []).length) {
+          const t = topics.find(t => receipts[0].h.topicIds.includes(t.id) && shop.shippingTopic.include.test(t.title));
+          const em = t && (stripVS(t.title).match(/\p{Extended_Pictographic}/u) || [])[0];
+          if (em) receipts[0].h.emoji = em;
+        }
         if (!receipts.length) W.push({ level: 'warn', text: `${label}: пост «коробка получена» не найден — возможно, коробка ещё не приехала. Администратора проверить не удалось.` });
         else {
           const rc = receipts[0];
           r.receipt = rc.p.id; r.albumId = rc.h.albumId; r.admin = rc.h.emoji;
           addSrc(`Получение ${label}`, wallUrl(shop, `-${shop.groupId}_${rc.p.id}`));
-          if (admin && rc.h.emoji && rc.h.emoji !== admin) {
+          if (admin && rc.h.emoji && emKey(rc.h.emoji) !== emKey(admin)) {
             r.wrongAdmin = rc.h.emoji;
             W.push({ level: 'error', text: `Коробка ${label} получена админкой ${rc.h.emoji}, а выбран ${admin}. Коробка не включена в эту заявку — оформите для неё отдельную заявку у ${rc.h.emoji}.`, links: [{ label: 'пост получения', url: wallUrl(shop, `-${shop.groupId}_${rc.p.id}`) }] });
             continue;
           }
+          r.receiptPosts = (rc.all || [rc]).map(x => x.p);
           r.receiptNotes = (rc.p.text || '').split('\n').filter(l => /не\s*(приехал|пришл|пришел|пришёл)|приехал|ожидаем/i.test(l)).map(l => l.trim());
-          r.receiptMentions = (rc.p.text || '').split('\n').filter(l => !/^\s*\d+\.\s*[\[@]/.test(l) && findTargetInLine(l, target).status === 'match').map(l => l.trim());
+          r.receiptMentions = shop.extraOrders ? [] : (rc.p.text || '').split('\n').filter(l => !/^\s*\d+\.\s*[\[@]/.test(l) && findTargetInLine(l, target).status === 'match').map(l => l.trim());
         }
         // 2) the box topic
         const bt = topics.filter(t => { const m = shop.boxTopic(t.title); return m && m.country === b.country && m.num === b.num; });
@@ -1101,23 +1131,67 @@ details.more > summary { cursor: pointer; font-size: .9rem; color: var(--muted);
           prog(`${label}: читаю обсуждение с разборами…`);
           const key = 'bt' + t.id;
           const items = cache[key] || (cache[key] = await (async () => { const all = []; for (let off = 0; ; ) { const x = await api('board.getComments', { group_id: shop.groupId, topic_id: t.id, count: 100, offset: off, sort: 'asc' }); all.push(...x.items); off += x.items.length; if (!x.items.length || off >= x.count) break; } return all; })());
-          for (const c of items.filter(x => x.from_id < 0)) {
-            const o = parseOrderComment(c.text || '', target);
+          for (const c of items.filter(x => x.from_id < 0 && (!shop.isOrderComment || shop.isOrderComment(x.text || '')))) {
+            const o = parseOrderComment(c.text || '', target, shop);
             if (o.name) r.allOrders.push(o.name);
             const commentUrl = `${topicUrl(t)}?post=${c.id}`;
             if (o.hits) r.orders.push({ ...o, commentUrl });
             if (o.ambiguous.length) W.push({ level: 'warn', text: `${label}, «${o.name}»: имя без ссылки на профиль — не принято автоматически:\n${o.ambiguous.join('\n')}`, links: [{ label: 'комментарий', url: commentUrl }] });
           }
         }
+        // orders that also came in this box, listed in the receipt post
+        if (shop.extraOrders) for (const p of r.receiptPosts || []) for (const block of shop.extraOrders(p.text || '')) {
+          const o = parseOrderComment(block, target, shop);
+          if (!o.name) continue;
+          if (!r.allOrders.includes(o.name)) r.allOrders.push(o.name);
+          if (o.hits && !r.orders.some(x => x.name === o.name)) { r.orders.push({ ...o, commentUrl: wallUrl(shop, `-${shop.groupId}_${p.id}`), fromReceipt: true });
+            W.push({ level: 'info', text: `${label}: «${o.name}» указан в посте получения как приехавший в этой коробке — добавлен в заявку.`, links: [{ label: 'пост получения', url: wallUrl(shop, `-${shop.groupId}_${p.id}`) }] }); }
+        }
+        // payment links from the wall ("оплата коллективного кор. разбора #1698")
+        if (shop.paymentQuery) for (const o of r.orders) {
+          if (o.links.length) continue;
+          prog(`${label}: ищу оплату «${o.name}»…`);
+          const q = shop.paymentQuery(o, b);
+          try {
+            const s = cache['pq:' + q] || (cache['pq:' + q] = await api('wall.search', { owner_id: -shop.groupId, query: q, count: 20 }));
+            const posts = s.items.filter(p => p.post_type !== 'reply' && !p.post_id && shop.isPaymentPost(p.text || '', o, b));
+            const mine = posts.filter(p => (p.text || '').split('\n').some(l => findTargetInLine(l, target).status === 'match'));
+            o.links = mine.map(p => `-${shop.groupId}_${p.id}`);
+            if (!mine.length && posts.length) o.paymentNoTarget = posts.map(p => `-${shop.groupId}_${p.id}`);
+          } catch (e) { if (e instanceof FatalVkError) throw e; W.push({ level: 'warn', text: `${label}, «${o.name}»: оплата не найдена (${errText(e)}).` }); }
+        }
+        // box shipping post: the link and the recipient's number in it, and the orders it lists for her
+        if (shop.boxPaymentQuery) {
+          try {
+            const q = shop.boxPaymentQuery(b);
+            const s = cache['bp:' + q] || (cache['bp:' + q] = await api('wall.search', { owner_id: -shop.groupId, query: q, count: 30 }));
+            for (const p of s.items.filter(p => p.post_type !== 'reply' && !p.post_id && shop.isBoxPaymentPost(p.text || '', b))) {
+              for (const l of stripVS(p.text || '').split('\n')) {
+                if (findTargetInLine(l, target).status !== 'match') continue;
+                const n = (l.match(/^\D*?(\d+)\s*[.)]\s*[\[@]/) || [])[1] || null;
+                r.boxPay = r.boxPay || []; r.boxPay.push({ ref: `-${shop.groupId}_${p.id}`, num: n, orders: shop.boxPaymentOrders(l, [...r.orders.map(o => o.kind + o.num), ...r.allOrders.map(n => { const k = shop.orderName && shop.orderName(n); return k && k.kind ? k.kind + k.num : null; }).filter(Boolean)]) });
+                addSrc(`Оплата доставки ${label}`, wallUrl(shop, `-${shop.groupId}_${p.id}`));
+              }
+            }
+            if (r.boxPay) {
+              const listed = [...new Set(r.boxPay.flatMap(x => x.orders))];
+              const have = r.orders.map(o => o.kind + o.num);
+              const notInTopic = listed.filter(k => !have.includes(k));
+              if (notInTopic.length) W.push({ level: 'warn', text: `${label}: в оплате доставки у вас есть ${notInTopic.map(k => k.replace(/^(колл|инд)/, '$1.#')).join(', ')}, но в обсуждении коробки и в посте получения эти разборы не найдены. Проверьте и добавьте вручную.`, links: r.boxPay.map(x => ({ label: 'оплата доставки', url: wallUrl(shop, x.ref) })) });
+              const notPaid = r.orders.filter(o => o.kind && !listed.includes(o.kind + o.num));
+              if (notPaid.length) W.push({ level: 'info', text: `${label}: ${notPaid.map(o => '«' + o.name + '»').join(', ')} нет в вашей строке оплаты доставки — возможно, это доплата отдельным постом.` });
+            } else W.push({ level: 'warn', text: `${label}: не нашёл вас в постах «${q}».` });
+          } catch (e) { if (e instanceof FatalVkError) throw e; W.push({ level: 'warn', text: `${label}: оплата доставки не проверена (${errText(e)}).` }); }
+        }
         // 3) per-order checks
         for (const o of r.orders) {
           if (!o.links.length) {
-            W.push({ level: o.payInDM ? 'warn' : 'error', text: `${label}, «${o.name}»: ${o.payInDM ? 'оплата была в лс — ссылки на пост нет, приложите скрин оплаты' : 'нет ссылки на оплату'}.`, links: [{ label: 'комментарий', url: o.commentUrl }] });
+            W.push({ level: o.payInDM ? 'warn' : 'error', text: `${label}, «${o.name}»: ${o.payInDM ? 'оплата была в лс — ссылки на пост нет, приложите скрин оплаты' : o.paymentNoTarget ? 'в посте оплаты вас нет (возможно, позицию переписали на вас) — приложите скриншот из обсуждения' : 'нет ссылки на оплату'}.`, links: [{ label: 'комментарий', url: o.commentUrl }, ...(o.paymentNoTarget || []).map(ref => ({ label: 'пост оплаты', url: wallUrl(shop, ref) }))] });
           }
           for (const ref of o.links) addSrc(`Оплата «${o.name}»`, wallUrl(shop, ref));
           if (o.status && shop.statusElsewhere && shop.statusElsewhere(o.status, b)) W.push({ level: 'warn', text: `${label}, «${o.name}»: статус «${o.status}» — возможно, позиция перенесена в другую коробку.`, links: [{ label: 'комментарий', url: o.commentUrl }] });
           if (!o.positions.length && o.hits) o.positions = [];
-          for (const n of (r.receiptNotes || []).filter(n => /не\s*(приехал|пришл|пришел|пришёл)/i.test(n))) if (shop.sameOrder(n, o.name)) W.push({ level: 'error', text: `${label}: в посте получения сказано «${n}» — похоже, это ваша позиция «${o.name}». Проверьте, не нужно ли убрать её из заявки.`, links: [{ label: 'пост получения', url: wallUrl(shop, `-${shop.groupId}_${r.receipt}`) }] });
+          for (const n of (r.receiptNotes || []).filter(n => /не\s*(приехал|пришл|пришел|пришёл)/i.test(n))) if (shop.sameOrder && shop.sameOrder(n, o.name)) W.push({ level: 'error', text: `${label}: в посте получения сказано «${n}» — похоже, это ваша позиция «${o.name}». Проверьте, не нужно ли убрать её из заявки.`, links: [{ label: 'пост получения', url: wallUrl(shop, `-${shop.groupId}_${r.receipt}`) }] });
         }
         if ((r.receiptMentions || []).length) W.push({ level: 'warn', text: `${label}: получатель упомянут в посте получения отдельно — возможно, дополнительная позиция:\n${r.receiptMentions.join('\n')}`, links: [{ label: 'пост получения', url: wallUrl(shop, `-${shop.groupId}_${r.receipt}`) }] });
         if (!r.orders.length) { W.push({ level: 'error', text: `В обсуждении ${label} нет позиций получателя.`, links: bt.map(t => ({ label: t.title, url: topicUrl(t) })) }); r.error = 'no-entries'; }
@@ -1156,7 +1230,12 @@ details.more > summary { cursor: pointer; font-size: .9rem; color: var(--muted);
     // become one block — box, then each order with its positions and its link(s) under it — numbered "1-3.".
     const MERGE = ['box', 'order', 'group', 'payment'];
     const merged = template.items.filter(i => MERGE.includes(i.type));
-    const mergedBlock = () => boxRes.flatMap(r => [r.label, ...(r.orders.length ? [] : [`[проверить вручную: позиции в ${r.label} не найдены]`]),
+    const boxPayItem = merged.find(i => i.boxPayment);
+    const boxPayLines = r => !boxPayItem ? [] : r.boxPay && r.boxPay.length
+      ? r.boxPay.map(x => `оплата доставки: ${wallUrl(shop, x.ref)}` + (x.num ? `, мой номер ${x.num}` : ', [ваш номер в посте]'))
+      : ['[ссылка на оплату доставки до РФ + ваш порядковый номер]'];
+    if (boxPayItem) for (const r of boxRes) if (!(r.boxPay && r.boxPay.length)) manual.push(`Добавьте ссылку на оплату доставки ${r.label} до РФ и свой номер в ней.`);
+    const mergedBlock = () => boxRes.flatMap(r => [r.label, ...boxPayLines(r), ...(r.orders.length ? [] : [`[проверить вручную: позиции в ${r.label} не найдены]`]),
       ...r.orders.flatMap(o => [orderName(o), ...(o.links.length ? o.links.map(ref => wallUrl(shop, ref)) : [o.payInDM ? '[оплата в лс — приложите скрин]' : `[добавить ссылку на оплату «${o.name}»]`])])]);
     const mergedNum = () => {
       const nums = merged.map(i => i.num), ints = nums.map(Number);
@@ -1170,7 +1249,7 @@ details.more > summary { cursor: pointer; font-size: .9rem; color: var(--muted);
       if (MERGE.includes(it.type)) {
         if (it !== merged[0]) continue;
         out.push(mergedNum(), ...mergedBlock());
-        if (merged.some(m => m.subTypes.includes('photo'))) out.push('+');
+        if (merged.some(m => m.subTypes.includes('photo') || /фото/i.test(m.text))) { out.push('+'); manual.push('Прикрепите фото своих позиций из фотоотчёта коробки.'); }
         continue;
       }
       if (it.type === 'box') body = [boxList];
@@ -1245,6 +1324,135 @@ details.more > summary { cursor: pointer; font-size: .9rem; color: var(--muted);
       headerRe: /∘\s*оплата\s*(∘|$)/i,
       headerCut: /∘\s*оплата/i,
     },
+  };
+  const SHOPS = (root.SHIP_SHOPS = root.SHIP_SHOPS || {});
+  SHOPS[shop.key] = shop;
+  if (typeof module !== 'undefined' && module.exports) module.exports = shop;
+})(typeof window !== 'undefined' ? window : globalThis);
+
+/* Shop config: "fimmiverse shop" (VK fimmiverseshop, club218183320).
+ * Topic-based, like myting:
+ *  - every box has a topic "32 КОР. КОРОБКА"; each admin comment there is one order:
+ *      "коллективный разбор #1698 / статус: получен в рф / трек: … / … 7. [id..|Name] (компакт Ынче) - 325 + 100 = 425 рублей 🌷"
+ *    (collective and individual orders are numbered separately: "коллективный разбор #1698", "индивидуальный разбор #743");
+ *  - the post "админка из МОСКВЫ 🦭 получила 32 кор. коробку!" names the admin, links the photo album and the delivery
+ *    topic, and can list orders that also came in this box ("🍂 индивидуальный кор. разбор #748: 1. [id..] (…)");
+ *  - payment links are not in the topic: each order has a wall post "оплата коллективного кор. разбора #1698";
+ *  - some admins also want the box shipping post "Оплата доставки 32-ой кор. коробки до РФ … ЧАСТЬ 1" and the
+ *    recipient's number in it ("🍊10. [id..|Name] - 1750 (колл.#1698 1д, колл.#1756 2к, …)").
+ */
+(function (root) {
+  'use strict';
+  const COUNTRY_ALIASES = {
+    'кор': ['кор', 'корея', 'корейская', 'корейск', 'kor'],
+    'кит': ['кит', 'китай', 'китайская', 'китайск', 'chn'],
+  };
+  const words = Object.values(COUNTRY_ALIASES).flat().sort((a, b) => b.length - a.length);
+  const countryOf = (word) => {
+    const w = String(word || '').toLowerCase();
+    for (const [code, al] of Object.entries(COUNTRY_ALIASES)) if (al.some(a => w === a || (a.length > 2 && w.startsWith(a)))) return code;
+    return null;
+  };
+  const strip = s => String(s || '').replace(/[︎️‍]/g, '');
+  const EMOJI = /\p{Extended_Pictographic}/u;
+  const ORDER_HEAD = /^[^\p{L}#]*(коллективн\S*|индивидуальн\S*)\s+(?:(кор|кит)\.?\s+)?разбор\S*\s*#\s*(\d+)/iu;
+  const kindOf = w => /^колл/i.test(w) ? 'колл' : 'инд';
+  const PRICE = /\s*[-–—]\s*\d[\d\s+*×=.,]*(?:руб\S*|р\.?|₽)?[^\p{L}]*$/u;
+
+  const shop = {
+    key: 'fimmiverse218183320',
+    name: 'fimmiverse',
+    groupId: 218183320,
+    linkDomain: 'vk.ru',
+    mode: 'topics',
+    countryWordRe: words.join('|'),
+    countryOf,
+    shortWord: { 'кор': 'кор', 'кит': 'кит' },
+    boxLabel: (b) => `${b.num} ${b.country}. коробка`,
+    shippingTopic: {
+      include: /доставк/i,
+      exclude: /самовывоз|раздач|консолидац|совместн|встреч/i,
+    },
+    // "32 КОР. КОРОБКА", "16 КИТ. КОРОБКА" ("22 КОРОБКА" without a country is too old to matter)
+    boxTopic(title) {
+      const m = strip(title).toLowerCase().match(/^\s*(\d+)\s*(кор|кит)\S*\s*коробка\s*$/);
+      return m ? { country: countryOf(m[2]), num: +m[1] } : null;
+    },
+    // only comments that start with an order header are orders ("статус: на стадии сборки" is the box itself)
+    isOrderComment: text => ORDER_HEAD.test(strip(text).split('\n')[0] || ''),
+    // "коллективный разбор #1698" -> name and key
+    orderName(text) {
+      const m = strip(text).split('\n')[0].match(ORDER_HEAD);
+      return m ? { name: `${kindOf(m[1]) === 'колл' ? 'коллективный' : 'индивидуальный'} разбор #${m[3]}`, kind: kindOf(m[1]), num: +m[3] } : null;
+    },
+    // the recipient's positions on her line:
+    //  "7. [id..] (компакт Ынче) - 325 + 100 = 425 рублей 🌷" -> "компакт Ынче"
+    //  "сынджу, шуи - 350 рублей - [id..] - 700+55*2 = 810 рублей" -> "сынджу, шуи"
+    //  "1, 2, 3, 5. [id..] - 1260+40*4 = 1420 рублей" -> "1, 2, 3, 5"
+    //  "3. [id..] - карта Гаыль - 1050+65 = 1115 рублей" -> "карта Гаыль";  "[id..] - 8200 рублей" -> ""
+    positionsFromLine(line, hit) {
+      const L = strip(line);
+      let left = L.slice(0, hit.start).replace(/^[\s•·\-–—*]+/, '').replace(/[\s\-–—:]+$/, '').trim();
+      let right = L.slice(hit.end).trim();
+      const paren = right.match(/^\(\s*(.+?)\s*\)\s*(?:[-–—]|$)/) || right.match(/^\((.+)\)/);
+      const slots = left.match(/^(\d+(?:\s*,\s*\d+)*)\s*[.)]?$/);
+      left = left.replace(/\s*[-–—]\s*\d[\d\s+*×=.,]*(?:руб\S*|р\.?|₽)\s*$/u, '').replace(/^\d+\s*[.)]\s*/, '').trim();
+      if (paren) { let t = paren[1].replace(/\s+/g, ' ').trim(); const open = (t.match(/\(/g) || []).length - (t.match(/\)/g) || []).length; if (open > 0) t += ')'.repeat(open); return t; }
+      const dash = right.replace(/^[-–—\s]+/, '').match(/^([^\d][^]*?)\s*[-–—]\s*\d/);
+      if (dash && /\p{L}/u.test(dash[1])) return dash[1].trim();
+      if (slots) return slots[1].replace(/\s*,\s*/g, ', ');
+      return left && /\p{L}/u.test(left) ? left : '';
+    },
+    // two posts per box: "админка из МОСКВЫ 🦭 получила 32 кор. коробку!" and "обсуждение для оформления доставки из 32 кор. коробки открыто!"
+    receiptQueries: b => [`получила ${b.num} ${b.country}. коробку`, `доставки из ${b.num} ${b.country}. коробки открыто`, `доставки ${b.num}-ой ${b.country}. коробки открыто`],
+    parseReceipt(text) {
+      const t = strip(text);
+      const first = t.split('\n')[0].toLowerCase();
+      const m = first.match(/получила\s+(\d+)\S*\s*(кор|кит)\S*\s+коробк/) || first.match(/доставки\s+(?:из\s+)?(\d+)\S*\s*(кор|кит)\S*\s+коробк\S*\s+открыто/);
+      if (!m) return null;
+      const em = first.match(/получила/) ? (t.split('\n')[0].match(new RegExp('админ\\S*[^\\n]*?(' + EMOJI.source + ')', 'u')) || [])[1] || null : (t.split('\n')[0].match(new RegExp('(' + EMOJI.source + ')', 'u')) || [])[1] || null;
+      const ids = [...t.matchAll(/album-\d+_(\d+)(?!\d|\.\.\.)/g)].map(x => x[1]).sort((a, b) => b.length - a.length);
+      const tp = [...t.matchAll(/topic-\d+_(\d+)(?!\d|\.\.\.)/g)].map(x => +x[1]);
+      return { country: countryOf(m[2]), num: +m[1], emoji: em, albumId: ids.length ? +ids[0] : null, topicIds: [...new Set(tp)] };
+    },
+    // "🍂 индивидуальный кор. разбор #748:\n1. [id..] (биндер хенджон)\n\n🍂коллективный кор. разбор #1706: …"
+    extraOrders(text) {
+      const L = strip(text).split('\n'); const out = []; let cur = null;
+      for (const l of L) {
+        if (ORDER_HEAD.test(l)) { cur = [l.replace(/[:\s]+$/, '')]; out.push(cur); continue; }
+        if (!cur) continue;
+        if (/^\s*[❗‼]|отмечаем всех|спасибо/i.test(l)) { cur = null; continue; }
+        cur.push(l);
+      }
+      return out.map(x => x.join('\n'));
+    },
+    // payment post of one order: "💐 оплата коллективного кор. разбора #1698"
+    paymentQuery: (o, b) => `оплата ${o.kind === 'колл' ? 'коллективного' : 'индивидуального'} ${b.country}. разбора #${o.num}`,
+    isPaymentPost(text, o, b) {
+      const m = strip(text).split('\n')[0].toLowerCase().match(/оплата\s+(коллективн|индивидуальн)\S*\s+(кор|кит)\S*\s+разбор\S*\s*#\s*(\d+)/);
+      return !!(m && kindOf(m[1]) === o.kind && countryOf(m[2]) === b.country && +m[3] === o.num);
+    },
+    // box shipping post: "Оплата доставки 32-ой кор. коробки до РФ 🦊 ЧАСТЬ 1"
+    // photos: "КОЛЛ. #1706" / "ИНДВ. #743" printed in big black letters on every photo of the box album
+    photoMode: 'stamp',
+    boxPaymentQuery: b => `Оплата доставки ${b.num}-ой ${b.country}. коробки до РФ`,
+    isBoxPaymentPost(text, b) {
+      const m = strip(text).split('\n')[0].toLowerCase().match(/оплата\s+доставки\s+(\d+)\S*\s*(кор|кит)\S*\s+коробки\s+до\s+рф/);
+      return !!(m && +m[1] === b.num && countryOf(m[2]) === b.country);
+    },
+    // "колл.#1698 1д, инд.#737 5в" -> ["колл1698", "инд737"] (no quantities)
+    // "колл.#1686", "индв.#1070", "колл.##1422"; a quantity can be glued on ("колл.#16862к" = #1686, 2 шт.):
+    // a glued number is read as the longest known order it starts with
+    boxPaymentOrders: (line, known) => [...strip(line).matchAll(/(колл|индв?)\.?\s*#+\s*(\d+)(\p{L})?/giu)].map(m => {
+      const kind = m[1].toLowerCase().slice(0, 4) === 'колл' ? 'колл' : 'инд';
+      let d = m[2];
+      if (m[3] && known && !known.includes(kind + d)) {
+        const pre = (known || []).filter(k => k.startsWith(kind) && d.startsWith(k.slice(kind.length)) && d.length - (k.length - kind.length) <= 2).sort((a, b) => b.length - a.length)[0];
+        if (pre) d = pre.slice(kind.length);
+      }
+      return kind + d;
+    }),
+    orderKey: o => o.kind + o.num,
   };
   const SHOPS = (root.SHIP_SHOPS = root.SHIP_SHOPS || {});
   SHOPS[shop.key] = shop;
@@ -1592,7 +1800,12 @@ details.more > summary { cursor: pointer; font-size: .9rem; color: var(--muted);
       if (!hw) { onStatus && onStatus('Загружаю распознавание надписей…'); hw = await Tesseract.createWorker('rus', 1, { workerBlobURL: true }); await hw.setParameters({ tessedit_pageseg_mode: '7', tessedit_char_whitelist: '#киторяп0123456789' }); }
       return hw;
     }
-    return { digits, russian, labels, hand, async close() { for (const w of [dig, rus, lab, hw]) if (w) await w.terminate(); dig = rus = lab = hw = null; } };
+    let stw = null;
+    async function stamp() {
+      if (!stw) { onStatus && onStatus('Загружаю распознавание подписей…'); stw = await Tesseract.createWorker('rus', 1, { workerBlobURL: true }); await stw.setParameters({ tessedit_pageseg_mode: '7', tessedit_char_whitelist: 'КОЛИНДВколиндв.#0123456789 ' }); }
+      return stw;
+    }
+    return { digits, russian, labels, hand, stamp, async close() { for (const w of [dig, rus, lab, hw, stw]) if (w) await w.terminate(); dig = rus = lab = hw = stw = null; } };
   }
 
   // Normalise OCR text to an order token: "4076" or "колл284" / "колл308.4"
@@ -1833,6 +2046,101 @@ details.more > summary { cursor: pointer; font-size: .9rem; color: var(--muted);
       if (confident) break;
     }
     return { labels: out, divider: false };
+  }
+
+
+  // ======================================================================
+  // Stamp mode (fimmiverse): every photo has the order printed on it in big black letters with a white outline,
+  // "КОЛЛ. #1706" / "ИНДВ. #743". Find that line of glyphs (dark blobs of one height, side by side, ringed by white),
+  // redraw only those glyphs black on white and read them as one line.
+  // ======================================================================
+  function stampCanvas(img) {
+    const k = Math.min(1, 1000 / img.width), W = Math.round(img.width * k), H = Math.round(img.height * k);
+    const c = document.createElement('canvas'); c.width = W; c.height = H; const x = c.getContext('2d'); x.drawImage(img, 0, 0, W, H);
+    const { lum } = lumSat(x.getImageData(0, 0, W, H).data, W * H);
+    const DARK = 90, lab = new Int32Array(W * H), comps = [], st = [];
+    let n = 0;
+    for (let p = 0; p < W * H; p++) {
+      if (lum[p] >= DARK || lab[p]) continue;
+      n++; let x0 = W, y0 = H, x1 = 0, y1 = 0, cnt = 0; st.push(p); lab[p] = n;
+      while (st.length) {
+        const q = st.pop(), qx = q % W, qy = (q / W) | 0; cnt++;
+        if (qx < x0) x0 = qx; if (qx > x1) x1 = qx; if (qy < y0) y0 = qy; if (qy > y1) y1 = qy;
+        if (qx > 0 && lum[q - 1] < DARK && !lab[q - 1]) { lab[q - 1] = n; st.push(q - 1); }
+        if (qx < W - 1 && lum[q + 1] < DARK && !lab[q + 1]) { lab[q + 1] = n; st.push(q + 1); }
+        if (qy > 0 && lum[q - W] < DARK && !lab[q - W]) { lab[q - W] = n; st.push(q - W); }
+        if (qy < H - 1 && lum[q + W] < DARK && !lab[q + W]) { lab[q + W] = n; st.push(q + W); }
+      }
+      comps.push({ id: n, x0, y0, x1, y1, w: x1 - x0 + 1, h: y1 - y0 + 1, cnt });
+    }
+    const G = comps.filter(o => o.h >= H * 0.025 && o.h <= H * 0.14 && o.w <= o.h * 2.5 && o.w >= o.h * 0.15 && o.cnt >= 20 && o.cnt / (o.w * o.h) < 0.85);
+    // white outline: the pixels 3 px outside each glyph's edges are bright
+    for (const o of G) {
+      let br = 0, tot = 0;
+      const probe = (xx, yy) => { if (xx < 0 || yy < 0 || xx >= W || yy >= H || lab[yy * W + xx] === o.id) return; tot++; if (lum[yy * W + xx] > 175) br++; };
+      for (let yy = o.y0; yy <= o.y1; yy += 2) { let f = -1, l = -1; for (let xx = o.x0; xx <= o.x1; xx++) if (lab[yy * W + xx] === o.id) { if (f < 0) f = xx; l = xx; } if (f >= 0) { probe(f - 3, yy); probe(l + 3, yy); } }
+      for (let xx = o.x0; xx <= o.x1; xx += 2) { let f = -1, l = -1; for (let yy = o.y0; yy <= o.y1; yy++) if (lab[yy * W + xx] === o.id) { if (f < 0) f = yy; l = yy; } if (f >= 0) { probe(xx, f - 3); probe(xx, l + 3); } }
+      o.ring = tot ? br / tot : 0;
+    }
+    const rows = [];
+    for (const o of G.sort((p, q) => p.x0 - q.x0)) {
+      const r = rows.find(r => Math.abs(r.y1 - o.y1) <= r.h * 0.2 && o.h <= r.h * 1.35 && o.h >= r.h * 0.6 && o.x0 - r.x1 < r.h * 2);
+      if (r) { r.g.push(o); r.x1 = Math.max(r.x1, o.x1); r.y0 = Math.min(r.y0, o.y0); r.y1 = Math.max(r.y1, o.y1); }
+      else rows.push({ g: [o], x0: o.x0, x1: o.x1, y0: o.y0, y1: o.y1, h: o.h });
+    }
+    for (const r of rows) r.ring = r.g.reduce((s, o) => s + o.ring, 0) / r.g.length;
+    const best = rows.filter(r => r.g.length >= 4 && r.ring > 0.6).sort((p, q) => q.ring * Math.min(q.g.length, 8) - p.ring * Math.min(p.g.length, 8))[0];
+    if (!best) return null;
+    // take every dark blob on that line (dots, glyphs whose outline is thin) and draw them black on white
+    const bh = best.y1 - best.y0 + 1;
+    const ext = comps.filter(o => { const ov = Math.min(o.y1, best.y1) - Math.max(o.y0, best.y0) + 1; return ov >= Math.min(o.h, bh) * 0.6 && o.h <= bh * 1.35 && o.x1 >= best.x0 - best.h * 2 && o.x0 <= best.x1 + best.h * 2; });
+    const ids = new Set(ext.map(o => o.id));
+    const pad = Math.round(bh * 0.4);
+    const bx0 = Math.max(0, Math.min(...ext.map(o => o.x0)) - pad), bx1 = Math.min(W - 1, Math.max(...ext.map(o => o.x1)) + pad);
+    const by0 = Math.max(0, Math.min(...ext.map(o => o.y0)) - pad), by1 = Math.min(H - 1, Math.max(...ext.map(o => o.y1)) + pad);
+    const t = document.createElement('canvas'); t.width = bx1 - bx0 + 1; t.height = by1 - by0 + 1;
+    const tx = t.getContext('2d'), im = tx.createImageData(t.width, t.height);
+    for (let yy = by0; yy <= by1; yy++) for (let xx = bx0; xx <= bx1; xx++) { const v = ids.has(lab[yy * W + xx]) ? 0 : 255, i = ((yy - by0) * t.width + (xx - bx0)) * 4; im.data[i] = im.data[i + 1] = im.data[i + 2] = v; im.data[i + 3] = 255; }
+    tx.putImageData(im, 0, 0);
+    const s = Math.min(3, 60 / bh), o = document.createElement('canvas'); o.width = Math.round(t.width * s); o.height = Math.round(t.height * s);
+    o.getContext('2d').drawImage(t, 0, 0, o.width, o.height);
+    return o;
+  }
+  async function readStamp(reader, img) {
+    const c = stampCanvas(img);
+    if (!c) return { text: null };
+    const r = await (await reader.stamp()).recognize(c);
+    return { text: (r.data.text || '').replace(/\s+/g, ' ').trim() };
+  }
+  // "КОЛЛ. #1706" -> {kind:'колл', digits:'1706'}; "ИНДВ #743" -> {kind:'инд', …}; kind null when unreadable
+  function parseStamp(text) {
+    const t = String(text || '').toLowerCase();
+    const h = t.lastIndexOf('#');
+    const left = h >= 0 ? t.slice(0, h) : t, right = h >= 0 ? t.slice(h + 1) : (t.match(/\d[\d .]*\d|\d/g) || []).sort((a, b) => b.length - a.length)[0] || '';
+    const kind = /кол|олл|к[оo]л/.test(left) ? 'колл' : /инд|ндв|идв|ид в|и н д/.test(left) ? 'инд' : null;
+    const digits = right.replace(/[^0-9]/g, '');
+    return digits.length >= 2 ? { kind, digits } : null;
+  }
+  // misreadings seen on these stamps: a stray digit added ("#41736"), "1" read as "4", "7" read as "1", "2", "0" or "41"
+  const STAMP_CONFUSED = { '1': '4', '7': '120' };
+  function stampMisread(num, read) {
+    if (read.length === num.length + 1) {
+      for (let i = 0; i < read.length; i++) if (read.slice(0, i) + read.slice(i + 1) === num) return true;
+      for (let i = 0; i < num.length; i++) if (num[i] === '7' && read === num.slice(0, i) + '41' + num.slice(i + 1)) return true;   // "#17415" = #1775
+      return false;
+    }
+    if (read.length !== num.length) return false;
+    let diff = 0;
+    for (let i = 0; i < num.length; i++) if (num[i] !== read[i]) { if (!(STAMP_CONFUSED[num[i]] || '').includes(read[i])) return false; diff++; }
+    return diff === 1;
+  }
+  // which of the box's orders the stamp names: exact number, else one digit off (OCR reads "1" as "4", adds a digit…)
+  // keys: [{key:'колл1706', kind, num}] -> { exact: [key], near: [key] }
+  function stampCandidates(st, keys) {
+    const pool = keys.filter(k => !st.kind || k.kind === st.kind);
+    const exact = pool.filter(k => String(k.num) === st.digits).map(k => k.key);
+    const near = exact.length ? [] : pool.filter(k => stampMisread(String(k.num), st.digits)).map(k => k.key);
+    return { exact, near };
   }
 
   // A photo server sometimes never answers: give up after `ms` instead of waiting forever.
@@ -2079,7 +2387,7 @@ details.more > summary { cursor: pointer; font-size: .9rem; color: var(--muted);
       // 2) read them; the estimate uses the recent pace of photos that actually had to be read (cached ones are instant)
       const total = work.reduce((n, w) => n + w.photos.length, 0);
       let done = 0, avgMs = null;
-      const remainingUncached = () => work.reduce((n, w) => n + w.photos.slice(w.res.scanned).filter(p => !(w.b.mode === 'labels' ? cache['L' + p.id] : cache[p.id])).length, 0);
+      const remainingUncached = () => work.reduce((n, w) => n + w.photos.slice(w.res.scanned).filter(p => !(w.b.mode === 'labels' ? cache['L' + p.id] : w.b.mode === 'stamp' ? cache['S' + p.id] : cache[p.id])).length, 0);
       for (const { b, res, photos } of work) {
         if (b.mode === 'seq') {
           const t0 = Date.now();
@@ -2094,6 +2402,36 @@ details.more > summary { cursor: pointer; font-size: .9rem; color: var(--muted);
         for (const p of photos) {
           if (shouldStop()) { out.stopped = true; break; }
           res.scanned++; done++;
+          if (b.mode === 'stamp') {
+            let rd = cache['S' + p.id];
+            if (!rd) {
+              const t0 = Date.now();
+              try { const img = await loadPhoto(p); rd = await readStamp(reader, img); cache['S' + p.id] = rd; }
+              catch (e) { rd = null; }
+              const ms = Date.now() - t0; avgMs = avgMs == null ? ms : avgMs * 0.8 + ms * 0.2;
+            }
+            onProgress(`${b.label}: фото ${res.scanned} из ${photos.length}`, { done, total, avgMs, remainingMs: avgMs == null ? null : Math.round(remainingUncached() * avgMs) });
+            const item = { id: p.id, thumb: bestUrl(p, 400), full: bestUrl(p, 2560), labels: rd && rd.text ? [rd.text] : [] };
+            if (!b._keys) {
+              const names = [...new Set([...(b.known || []), ...b.orders])];
+              b._keys = names.map(nm => { const k = b.keyOf(nm); return k && { ...k, key: k.kind + k.num, name: nm }; }).filter(Boolean);
+              b._mine = new Set(b.orders.map(nm => { const k = b.keyOf(nm); return k && k.kind + k.num; }).filter(Boolean));
+            }
+            const nameOf = key => b._keys.find(k => k.key === key).name;
+            const st = rd && rd.text ? parseStamp(rd.text) : null;
+            if (!st) {   // nothing printed found: a second photo of the order before it, if that was hers
+              if (prev && prev.orders.length && prev.run < 6) { prev.run++; (res.maybe = res.maybe || []).push({ ...item, orders: prev.orders, near: prev.label }); }
+              else res.unread.push(item);
+              continue;
+            }
+            const cand = stampCandidates(st, b._keys);
+            const mine = (cand.exact.length ? cand.exact : cand.near).filter(k => b._mine.has(k)).map(nameOf);
+            if (cand.exact.length === 1 && mine.length) res.matches.push({ ...item, orders: mine });
+            else if (mine.length) (res.maybe = res.maybe || []).push({ ...item, orders: mine });
+            else if (!cand.exact.length && !cand.near.length) res.unread.push(item);   // read, but no order of the box looks like it
+            prev = mine.length ? { orders: mine, label: rd.text, run: 0 } : null;
+            continue;
+          }
           if (b.mode === 'labels') {
             let rd = cache['L' + p.id];
             if (Array.isArray(rd)) rd = { labels: rd };   // older cache format
@@ -2150,7 +2488,7 @@ details.more > summary { cursor: pointer; font-size: .9rem; color: var(--muted);
     return out;
   }
 
-  const api = { inkWords, readHandNumbers, scanSequence, sequenceAnchors, sequencePlace, isDivider, chipRegions, readLabels, labelScore, classifyLabel, rankLabel, parseAlbumTitle, parseOrdinalWords, findAlbums, tokenFromDigits, tokenFromRussian, fuzzyKnown, tokenMatchesOrder, readPhoto, createReader, loadImage, bestUrl, scan };
+  const api = { stampCanvas, readStamp, parseStamp, stampCandidates, inkWords, readHandNumbers, scanSequence, sequenceAnchors, sequencePlace, isDivider, chipRegions, readLabels, labelScore, classifyLabel, rankLabel, parseAlbumTitle, parseOrdinalWords, findAlbums, tokenFromDigits, tokenFromRussian, fuzzyKnown, tokenMatchesOrder, readPhoto, createReader, loadImage, bestUrl, scan };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.ShipPhotos = api;
 })(typeof window !== 'undefined' ? window : globalThis);
@@ -2458,6 +2796,8 @@ details.more > summary { cursor: pointer; font-size: .9rem; color: var(--muted);
     const boxes = (r.boxRes || []).filter(b => !b.wrongAdmin && b.orders.length).map(b => {
       if (topicShop) {   // labels on photos are matched against the order names from the box topic
         const orders = b.orders.map(o => o.name);
+        if (shop().photoMode === 'stamp')   // "КОЛЛ. #1706" printed on each photo
+          return { box: b.box, label: shop().boxLabel(b.box), orders, known: new Set([...(b.allOrders || []), ...orders]), albumIds: b.albumId ? [b.albumId] : null, mode: 'stamp', keyOf: n => { const k = shop().orderName(n); return k && k.kind ? { kind: k.kind, num: k.num } : null; } };
         return { box: b.box, label: shop().boxLabel(b.box), orders, known: new Set([...(b.allOrders || []), ...orders]), albumIds: b.albumId ? [b.albumId] : null, mode: 'labels' };
       }
       if (shop().photoMode === 'seq')   // handwritten "#кит630" notes, album in order-number order
